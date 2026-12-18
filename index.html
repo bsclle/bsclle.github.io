@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CatchAClysm</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@6.22.0/dist/maplibre-gl.min.css" />
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@6.22.0/build/eslint-rules/prefer-type-for-data-shapes.min.js"></script>
+  
+  <script src="https://cdn.jsdelivr.net/npm/geotiff@3.0.5/dist-browser/geotiff.min.js"></script>
+  
+</head>
+<body>
+
+  <div id="sidebar">
+    <h2>CatchAClysm</h2>
+    
+    <label class="upload-btn" for="tif-input">.tif upload</label>
+    <input type="file" id="tif-input" accept=".tif,.tiff" multiple />
+    
+    <div id="status"></div>
+    <div id="layer-controls"></div>
+    
+    <div class="note">
+      14.1°E–21.0°E, 42.5°N–45.3°N<br><br>
+      <em>EPSG:4326</em>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <script type="module">
+    const maplibreUrl = ['https:/', 'cdn.jsdelivr.net', 'npm', 'maplibre-gl@6.22.0', 'dist', 'maplibre-gl.mjs'].join('/');
+    const styleUrl = ['https:/', 'tiles.openfreemap.org', 'styles', 'liberty'].join('/');
+
+    const maplibregl = await import(maplibreUrl);
+
+    const bound = [
+      [14.1, 42.5],
+      [21.0, 45.3]  
+    ];
+
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: styleUrl,
+      bounds: bound,
+      fitBoundsOptions: { padding: 20 },
+      maxBounds: bound
+    });
+
+    map.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+    const fileInput = document.getElementById('tif-input');
+    const controlsContainer = document.getElementById('layer-controls');
+    const statusEl = document.getElementById('status');
+    let layerCount = 0;
+
+    fileInput.addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files);
+      for (const file of files) {
+        await addLocalGeoTIFF(file);
+      }
+      fileInput.value = '';
+    });
+
+    async function addLocalGeoTIFF(file) {
+      statusEl.textContent = `Reading ${file.name}...`;
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const tiff = await window.GeoTIFF.fromArrayBuffer(arrayBuffer);
+        const image = await tiff.getImage();
+
+        const width = image.getWidth();
+        const height = image.getHeight();
+        const [minX, minY, maxX, maxY] = image.getBoundingBox();
+
+        if (Math.abs(minX) > 180 || Math.abs(maxX) > 180 || Math.abs(minY) > 90 || Math.abs(maxY) > 90) {
+          statusEl.textContent = `Error: ${file.name} projection 4326!!!`;
+          return;
+        }
+
+        const rasters = await image.readRasters();
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        const imgData = ctx.createImageData(width, height);
+        const data = imgData.data;
+
+        if (rasters.length >= 3) {
+          const r = rasters[0], g = rasters[1], b = rasters[2];
+          const a = rasters[3];
+          for (let i = 0; i < width * height; i++) {
+            data[i * 4] = r[i];
+            data[i * 4 + 1] = g[i];
+            data[i * 4 + 2] = b[i];
+            data[i * 4 + 3] = a ? a[i] : 255;
+          }
+        } else {
+          const band = rasters[0];
+          const noData = image.getGDALNoData();
+          let min = Infinity, max = -Infinity;
+          for (let i = 0; i < band.length; i++) {
+            const v = band[i];
+            if (v !== noData && !Number.isNaN(v)) {
+              if (v < min) min = v;
+              if (v > max) max = v;
+            }
+          }
+          const range = max - min || 1;
+          for (let i = 0; i < width * height; i++) {
+            const v = band[i];
+            if (v === noData || Number.isNaN(v)) {
+              data[i * 4 + 3] = 0;
+            } else {
+              const shade = Math.round(((v - min) / range) * 255);
+              data[i * 4] = shade;
+              data[i * 4 + 1] = shade;
+              data[i * 4 + 2] = shade;
+              data[i * 4 + 3] = 220;
+            }
+          }
+        }
+
+        ctx.putImageData(imgData, 0, 0);
+        const dataUrl = canvas.toDataURL('image/png');
+
+        layerCount++;
+        const layerId = `local-tif-${layerCount}`;
+
+        map.addSource(layerId, {
+          type: 'image',
+          url: dataUrl,
+          coordinates: [
+            [minX, maxY], 
+            [maxX, maxY], 
+            [maxX, minY], 
+            [minX, minY]  
+          ]
+        });
+
+        map.addLayer({
+          id: layerId,
+          type: 'raster',
+          source: layerId,
+          paint: { 'raster-opacity': 0.85 }
+        });
+
+        const label = document.createElement('label');
+        label.className = 'layer-item';
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = true;
+        checkbox.addEventListener('change', (ev) => {
+          map.setLayoutProperty(layerId, 'visibility', ev.target.checked ? 'visible' : 'none');
+        });
+
+        const span = document.createElement('span');
+        span.className = 'layer-name';
+        span.title = file.name;
+        span.textContent = file.name;
+
+        label.appendChild(checkbox);
+        label.appendChild(span);
+        controlsContainer.appendChild(label);
+
+        statusEl.textContent = '';
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = `Failed to load ${file.name}: ${err.message}`;
+      }
+    }
+  </script>
+
+
+</body>
+</html>
