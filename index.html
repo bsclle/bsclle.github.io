@@ -16,135 +16,81 @@
   <div id="sidebar">
     <h2>CatchAClysm</h2>
     
-    <label class="upload-btn" for="tif-input">.tif upload</label>
-    <input type="file" id="tif-input" accept=".tif,.tiff" multiple />
-    
     <div id="status"></div>
     <div id="layer-controls"></div>
     
     <div class="note">
       14.1°E–21.0°E, 42.5°N–45.3°N<br><br>
-      <em>EPSG:4326</em>
+      <em>EPSG:3857</em>
     </div>
   </div>
 
   <div id="map"></div>
 
   <script type="module">
+    const cssLink = document.createElement('link');
+    cssLink.rel = 'stylesheet';
+    cssLink.href = ['https:/', 'cdn.jsdelivr.net', 'npm', 'maplibre-gl@6.22.0', 'dist', 'maplibre-gl.css'].join('/');
+    document.head.appendChild(cssLink);
+
     const maplibreUrl = ['https:/', 'cdn.jsdelivr.net', 'npm', 'maplibre-gl@6.22.0', 'dist', 'maplibre-gl.mjs'].join('/');
+    const cogProtocolUrl = ['https:/', 'cdn.jsdelivr.net', 'npm', '@geomatico', 'maplibre-cog-protocol@0.5.0', '+esm'].join('/');
     const styleUrl = ['https:/', 'tiles.openfreemap.org', 'styles', 'liberty'].join('/');
 
-    const maplibregl = await import(maplibreUrl);
+    const [maplibregl, { cogProtocol }] = await Promise.all([
+      import(maplibreUrl),
+      import(cogProtocolUrl)
+    ]);
+    maplibregl.addProtocol('cog', cogProtocol);
 
-    const bound = [
-      [14.1, 42.5],
-      [21.0, 45.3]  
+    const cogLayers = [
+      {
+        id: 'fsi_01_cog',
+        name: 'Flood susceptibility - January',
+        url: new URL('./tifs/fsi_01_cog.tif', window.location.href).href,
+        visible: true
+      }/*,
+      {
+        id: 'fsi_02_cog',
+        name: 'Flood susceptibility - February',
+        url: new URL('./tifs/fsi_02_cog.tif', window.location.href).href,
+        visible: true
+      }*/
     ];
+
+    const bosniaBounds = [[14.1, 42.5], [21.0, 45.3]];
 
     const map = new maplibregl.Map({
       container: 'map',
       style: styleUrl,
-      bounds: bound,
+      bounds: bosniaBounds,
       fitBoundsOptions: { padding: 20 },
-      maxBounds: bound
+      maxBounds: bosniaBounds
     });
 
     map.addControl(new maplibregl.NavigationControl(), 'top-right');
 
-    const fileInput = document.getElementById('tif-input');
     const controlsContainer = document.getElementById('layer-controls');
     const statusEl = document.getElementById('status');
-    let layerCount = 0;
 
-    fileInput.addEventListener('change', async (e) => {
-      const files = Array.from(e.target.files);
-      for (const file of files) {
-        await addLocalGeoTIFF(file);
-      }
-      fileInput.value = '';
-    });
-
-    async function addLocalGeoTIFF(file) {
-      statusEl.textContent = `Reading ${file.name}...`;
-      try {
-        const arrayBuffer = await file.arrayBuffer();
-        const tiff = await window.GeoTIFF.fromArrayBuffer(arrayBuffer);
-        const image = await tiff.getImage();
-
-        const width = image.getWidth();
-        const height = image.getHeight();
-        const [minX, minY, maxX, maxY] = image.getBoundingBox();
-
-        if (Math.abs(minX) > 180 || Math.abs(maxX) > 180 || Math.abs(minY) > 90 || Math.abs(maxY) > 90) {
-          statusEl.textContent = `Error: ${file.name} projection 4326!!!`;
-          return;
-        }
-
-        const rasters = await image.readRasters();
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        const imgData = ctx.createImageData(width, height);
-        const data = imgData.data;
-
-        if (rasters.length >= 3) {
-          const r = rasters[0], g = rasters[1], b = rasters[2];
-          const a = rasters[3];
-          for (let i = 0; i < width * height; i++) {
-            data[i * 4] = r[i];
-            data[i * 4 + 1] = g[i];
-            data[i * 4 + 2] = b[i];
-            data[i * 4 + 3] = a ? a[i] : 255;
-          }
-        } else {
-          const band = rasters[0];
-          const noData = image.getGDALNoData();
-          let min = Infinity, max = -Infinity;
-          for (let i = 0; i < band.length; i++) {
-            const v = band[i];
-            if (v !== noData && !Number.isNaN(v)) {
-              if (v < min) min = v;
-              if (v > max) max = v;
-            }
-          }
-          const range = max - min || 1;
-          for (let i = 0; i < width * height; i++) {
-            const v = band[i];
-            if (v === noData || Number.isNaN(v)) {
-              data[i * 4 + 3] = 0;
-            } else {
-              const shade = Math.round(((v - min) / range) * 255);
-              data[i * 4] = shade;
-              data[i * 4 + 1] = shade;
-              data[i * 4 + 2] = shade;
-              data[i * 4 + 3] = 220;
-            }
-          }
-        }
-
-        ctx.putImageData(imgData, 0, 0);
-        const dataUrl = canvas.toDataURL('image/png');
-
-        layerCount++;
-        const layerId = `local-tif-${layerCount}`;
-
-        map.addSource(layerId, {
-          type: 'image',
-          url: dataUrl,
-          coordinates: [
-            [minX, maxY], 
-            [maxX, maxY], 
-            [maxX, minY], 
-            [minX, minY]  
-          ]
+    map.on('load', () => {
+      for (const layer of cogLayers) {
+        map.addSource(layer.id, {
+          type: 'raster',
+          url: `cog://${layer.url}`,
+          tileSize: 256
         });
 
         map.addLayer({
-          id: layerId,
+          id: layer.id,
           type: 'raster',
-          source: layerId,
-          paint: { 'raster-opacity': 0.85 }
+          source: layer.id,
+          layout: {
+            visibility: layer.visible ? 'visible' : 'none'
+          },
+          paint: {
+            'raster-opacity': 0.85
+          }
         });
 
         const label = document.createElement('label');
@@ -152,27 +98,22 @@
 
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
-        checkbox.checked = true;
+        checkbox.checked = layer.visible;
         checkbox.addEventListener('change', (ev) => {
-          map.setLayoutProperty(layerId, 'visibility', ev.target.checked ? 'visible' : 'none');
+          map.setLayoutProperty(layer.id, 'visibility', ev.target.checked ? 'visible' : 'none');
         });
 
         const span = document.createElement('span');
-        span.className = 'layer-name';
-        span.title = file.name;
-        span.textContent = file.name;
+        span.textContent = layer.name;
 
-        label.appendChild(checkbox);
-        label.appendChild(span);
+        label.append(checkbox, span);
         controlsContainer.appendChild(label);
-
-        statusEl.textContent = '';
-      } catch (err) {
-        console.error(err);
-        statusEl.textContent = `Failed to load ${file.name}: ${err.message}`;
       }
-    }
+
+      statusEl.textContent = '';
+    });
   </script>
+
 
 
 </body>
